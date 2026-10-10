@@ -37,6 +37,9 @@ MAX_IMAGE_BYTES = 4_500_000   # keep a single tool result comfortably under limi
 # --------------------------------------------------------------------------
 # CDP plumbing
 # --------------------------------------------------------------------------
+PROFILE = "/tmp/nginx-pool-mcp-profile"   # the browser this server launches (and may stop)
+
+
 def _browser_up(timeout=1.5):
     try:
         requests.get(CDP_HOST + "/json/version", timeout=timeout)
@@ -55,10 +58,9 @@ def ensure_browser():
     if not binary:
         raise RuntimeError("no Chromium/Chrome binary found on PATH")
     port = CDP_HOST.rsplit(":", 1)[-1]
-    profile = "/tmp/nginx-pool-mcp-profile"
     subprocess.Popen(
         [binary, *CHROME_FLAGS, "--remote-debugging-port=" + port,
-         "--user-data-dir=" + profile, "about:blank"],
+         "--user-data-dir=" + PROFILE, "about:blank"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     for _ in range(60):
         time.sleep(.5)
@@ -716,6 +718,44 @@ def release_tabs():
         TAB.close()
         TAB = None
     reap_owned()
+    quit_idle_browser()
+
+
+def quit_idle_browser():
+    """Stop the browser when the last session leaves. It is launched detached
+    (ensure_browser) so that sessions can share it, which also let it outlive
+    them all: twelve days idle, its software GPU process ticking the whole time.
+    Only the one we launch (our profile), only when no other server.py runs and
+    no page is left but blank ones; the next session starts it again."""
+    try:
+        me = os.getpid()
+        for pid in (d for d in os.listdir("/proc") if d.isdigit() and int(d) != me):
+            try:
+                cmd = open("/proc/%s/cmdline" % pid, "rb").read().decode("utf-8", "replace")
+            except OSError:
+                continue
+            if "mcp/browser/server.py" in cmd:
+                return   # another session shares the browser
+        tabs = requests.get(CDP_HOST + "/json/list", timeout=3).json()
+        if any(t.get("type") == "page" and not str(t.get("url", "")).startswith("about:") for t in tabs):
+            return       # a page someone opened by hand (or a session that crashed mid-work): leave it
+        ws_url = requests.get(CDP_HOST + "/json/version", timeout=3).json().get("webSocketDebuggerUrl")
+        browser = next((d for d in os.listdir("/proc") if d.isdigit()
+                        and b"--user-data-dir=" + PROFILE.encode() in _cmdline(d) and b"--type=" not in _cmdline(d)), None)
+        if not ws_url or not browser:
+            return       # not the browser we launch: not ours to stop
+        ws = websocket.create_connection(ws_url, timeout=5, suppress_origin=True)
+        ws.send(json.dumps({"id": 1, "method": "Browser.close"}))
+        ws.close()
+    except Exception:
+        pass             # best effort: a browser left running is only the old behaviour
+
+
+def _cmdline(pid):
+    try:
+        return open("/proc/%s/cmdline" % pid, "rb").read()
+    except OSError:
+        return b""
 
 
 def main():
